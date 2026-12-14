@@ -1,0 +1,57 @@
+# ------------------------------------------------------------------
+# Upstream JobSpy Backend (cloned fresh per user on first setup)
+# ------------------------------------------------------------------
+vendor/JobSpy/
+
+# ------------------------------------------------------------------
+# Local User Data, Databases, Preferences, Proxies & Credentials
+# ------------------------------------------------------------------
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
+proxies.txt
+*credentials*
+*secret*
+user_config.*
+user_preferences.*
+
+# ------------------------------------------------------------------
+# Python / Backend Environment & Caches
+# ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+backend/uv.lock
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ------------------------------------------------------------------
+# Frontend Dependencies, Build Outputs & TypeScript Incremental Cache
+# ------------------------------------------------------------------
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# ------------------------------------------------------------------
+# OS & Editor Metadata
+# ------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

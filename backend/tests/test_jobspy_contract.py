@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from app.jobspy_adapter import (
+    build_scrape_kwargs,
+    get_capabilities,
+    get_contract_health,
+    get_supported_scrape_params,
+    normalize_dataframe,
+    scrape_single_site,
+)
+from app.main import create_app
+from app.schemas import NormalizedJob, SearchRequest
+from app.storage import LocalStore
+
+
+def test_jobspy_imports_and_scrape_callable() -> None:
+    import jobspy
+
+    assert callable(getattr(jobspy, "scrape_jobs", None))
+
+
+def test_capabilities_introspection_stable() -> None:
+    caps = get_capabilities()
+    assert caps.contract_version == "1.0.0"
+    assert caps.jobspy_version and caps.jobspy_version != "unknown"
+    site_ids = {s.id for s in caps.sites}
+    assert "indeed" in site_ids
+    assert "linkedin" in site_ids
+    assert len(caps.countries) >= 20
+    assert len(caps.job_types) >= 4
+    assert "site_name" in caps.supported_params
+    assert "search_term" in caps.supported_params
+
+
+def test_contract_health_is_green() -> None:
+    health = get_contract_health()
+    assert health.healthy is True, f"Contract issues: {health.issues}"
+    assert health.scrape_jobs_callable is True
+    assert health.detected_sites_count >= 4
+
+
+def test_build_scrape_kwargs_adapts_across_jobspy_versions() -> None:
+    req = SearchRequest(
+        sites=["indeed"],
+        search_term="staff software engineer",
+        location="Austin, TX",
+        fetch_description=True,
+        extra_params={"future_upstream_flag": True, "unknown_param": "drop_me"},
+    )
+
+    # 1. Against currently installed JobSpy
+    installed_params = set(get_supported_scrape_params().keys())
+    kwargs_now = build_scrape_kwargs(req, "indeed", supported_params=installed_params)
+    assert set(kwargs_now.keys()).issubset(installed_params)
+    assert kwargs_now["site_name"] == ["indeed"]
+    assert "unknown_param" not in kwargs_now
+
+    # 2. Simulated legacy JobSpy 1.1.x (only linkedin_fetch_description exists)
+    legacy_params = {"site_name", "search_term", "location", "linkedin_fetch_description"}
+    kwargs_legacy = build_scrape_kwargs(req, "indeed", supported_params=legacy_params)
+    assert kwargs_legacy["linkedin_fetch_description"] is True
+    assert "fetch_description" not in kwargs_legacy
+
+    # 3. Simulated future JobSpy 2.0 (deprecated param removed, new upstream param added)
+    future_params = {
+        "site_name",
+        "search_term",
+        "location",
+        "fetch_description",
+        "future_upstream_flag",
+    }
+    kwargs_future = build_scrape_kwargs(req, "indeed", supported_params=future_params)
+    assert kwargs_future["fetch_description"] is True
+    assert "linkedin_fetch_description" not in kwargs_future
+    assert kwargs_future["future_upstream_flag"] is True
+    assert "unknown_param" not in kwargs_future
+
+
+def test_normalizer_handles_core_and_future_extra_columns() -> None:
+    df = pd.DataFrame(
+        [
+            {
+                "id": "job-123",
+                "site": "indeed",
+                "job_url": "https://www.indeed.com/viewjob?jk=123",
+                "title": "Senior Backend Engineer",
+                "company": "Acme Labs",
+                "location": "San Francisco, CA, USA",
+                "date_posted": date(2026, 12, 10),
+                "job_type": "fulltime, contract",
+                "interval": "hourly",
+                "min_amount": 80.0,
+                "max_amount": 100.0,
+                "currency": "USD",
+                "is_remote": True,
+                "skills": "Python, FastAPI, SQL",
+                "emails": "recruiting@acme.example",
+                "company_rating": float("nan"),
+                # Brand-new simulated columns from a future JobSpy release:
+                "visa_sponsorship": True,
+                "applicant_count": 42,
+            }
+        ]
+    )
+
+    jobs, cols, extra_cols = normalize_dataframe(df, fallback_site="indeed")
+    assert len(jobs) == 1
+    assert "visa_sponsorship" in cols
+    assert extra_cols == ["visa_sponsorship", "applicant_count"]
+
+    job = jobs[0]
+    assert job.site == "indeed"
+    assert job.date_posted == "2026-12-10"
+    assert job.job_type == ["fulltime", "contract"]
+    assert job.skills == ["Python", "FastAPI", "SQL"]
+    assert job.emails == ["recruiting@acme.example"]
+    assert job.company_rating is None
+    assert job.annualized_min == 166400.0
+    assert job.annualized_max == 208000.0
+    assert job.extra_fields == {"visa_sponsorship": True, "applicant_count": 42}
+
+
+def test_scrape_single_site_extracts_attrs_feedback() -> None:
+    mock_df = pd.DataFrame(
+        [
+            {
+                "id": "li-9",
+                "site": "linkedin",
+                "job_url": "https://www.linkedin.com/jobs/view/9",
+                "title": "Platform Engineer",
+                "company": "Orbit",
+            }
+        ]
+    )
+    mock_df.attrs = {
+        "errors": {},
+        "warnings": {"linkedin": ["Could not fetch 1 description page"]},
+    }
+
+    with patch("jobspy.scrape_jobs", return_value=mock_df):
+        outcome = scrape_single_site(
+            SearchRequest(sites=["linkedin"], search_term="platform engineer"),
+            "linkedin",
+        )
+
+    assert outcome.error is None
+    assert outcome.warnings == ["Could not fetch 1 description page"]
+    assert len(outcome.jobs) == 1
+    assert outcome.jobs[0].title == "Platform Engineer"
+
+
+def test_fastapi_v1_contract_endpoints(tmp_path: Path) -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        # Isolate SQLite storage to temp dir for test hygiene
+        app.state.store = LocalStore(db_path=tmp_path / "test.db")
+        app.state.search_manager.store = app.state.store
+
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        health_json = r_health.json()
+        assert health_json["status"] == "ok"
+        assert health_json["boot_id"]
+
+        r_caps = client.get("/api/v1/capabilities")
+        assert r_caps.status_code == 200
+        caps = r_caps.json()
+        assert len(caps["sites"]) >= 4
+        assert len(caps["countries"]) >= 20
+
+        r_sys = client.get("/api/v1/system/status")
+        assert r_sys.status_code == 200
+        sys_json = r_sys.json()
+        assert sys_json["contract_health"]["healthy"] is True
+        assert sys_json["boot_id"] == health_json["boot_id"]
+        assert isinstance(sys_json["supervised"], bool)
+
+        # Saved search roundtrip
+        r_save = client.post(
+            "/api/v1/saved-searches",
+            json={
+                "name": "Remote Python",
+                "request": {"sites": ["indeed"], "search_term": "python", "is_remote": True},
+            },
+        )
+        assert r_save.status_code == 200
+        saved_id = r_save.json()["id"]
+        assert len(client.get("/api/v1/saved-searches").json()) == 1
+        assert client.delete(f"/api/v1/saved-searches/{saved_id}").status_code == 200
+
+        # Tracked job roundtrip
+        sample_job = NormalizedJob(
+            uid="abc12345",
+            dedupe_key="dedupe123",
+            site="indeed",
+            job_url="https://example.com/job/1",
+            title="ML Engineer",
+            company="Nova",
+        )
+        r_track = client.put(
+            "/api/v1/tracked-jobs/abc12345",
+            json={"job": sample_job.model_dump(), "pipeline_status": "saved", "notes": "Great fit"},
+        )
+        assert r_track.status_code == 200
+        r_patch = client.patch(
+            "/api/v1/tracked-jobs/abc12345",
+            json={"pipeline_status": "applied"},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["pipeline_status"] == "applied"

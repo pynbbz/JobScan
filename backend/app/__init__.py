@@ -1,0 +1,1 @@
+"""JobScan Backend package."""
