@@ -15,6 +15,7 @@ This public repository ships **only the Web UI/UX, a thin anti-corruption adapte
 - **Smart Query Workbench**: Boolean query helper chips, 60+ countries with country-board mismatch hints, posted-within filters, job type, remote/easy-apply/full-description/annualize toggles, proxy rotation, and auto-discovered upstream parameters.
 - **Instant Client-Side Analysis**: Deduplication across boards, salary range filtering, sorting, Card & Table views, analytics summary bar, Markdown job description rendering, and CSV/JSON/JSONL export.
 - **Local Application Tracker & Presets**: Bookmark jobs across `Saved → Applied → Interview → Offer → Rejected` with private notes, save reusable search presets, and reopen archived scrape runs instantaneously.
+- **One-Click Portable Backup & Restore**: Click **Backup** in the top bar to download a single `.json` snapshot of your workspace preferences, default proxy settings, saved search presets, tracked jobs/notes, and archived runs — then import it on a new device (`Merge` or `Replace`) to pick up right where you left off.
 - **Automatic Upstream Update Check & One-Click Update**: Checks `speedyapply/JobSpy` on launch, displays recent upstream commits, and lets you click **Update & Restart** right inside the Web UI with automated contract verification and rollback protection.
 
 ---
@@ -105,6 +106,7 @@ JobScan/
 
 - JobScan binds strictly to `127.0.0.1` on your local computer and uses your normal internet connection solely to scrape job boards you select and check GitHub for JobSpy updates.
 - Your scraped job history, saved query presets, tracked jobs, notes, and any optional proxy settings are stored exclusively in local `data/jobscan.db` (excluded from Git via `.gitignore`).
+- Portable backup files (`jobscan-backup-*.json`) are also excluded by `.gitignore` — store exported backups privately if they contain proxy credentials or personal notes.
 - Never commit `.env` files, proxy lists, CA certificates (`*.pem`/`*.crt`), or `data/` to a public repository — all of these are pre-configured in `.gitignore`.
 
 ---

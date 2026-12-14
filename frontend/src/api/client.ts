@@ -1,6 +1,8 @@
 import type {
+  BackupImportSummary,
   CapabilitiesResponse,
   HealthResponse,
+  JobScanBackup,
   JobSpySystemStatus,
   NormalizedJob,
   PipelineStatus,
@@ -11,6 +13,7 @@ import type {
   SiteExecutionStatus,
   TrackedJob,
   UpdateActionResponse,
+  UserPreferences,
 } from "../types/api";
 
 const API_BASE = "/api/v1";
@@ -145,6 +148,31 @@ export const api = {
   deleteTrackedJob(uid: string): Promise<{ deleted: boolean }> {
     return apiFetch(`/tracked-jobs/${encodeURIComponent(uid)}`, {
       method: "DELETE",
+    });
+  },
+
+  getPreferences(): Promise<UserPreferences> {
+    return apiFetch("/preferences");
+  },
+
+  savePreferences(prefs: UserPreferences): Promise<UserPreferences> {
+    return apiFetch("/preferences", {
+      method: "PUT",
+      body: JSON.stringify(prefs),
+    });
+  },
+
+  getBackupExportUrl(includeHistory = true): string {
+    return `${API_BASE}/backup/export?include_history=${includeHistory ? "true" : "false"}`;
+  },
+
+  importBackup(
+    backup: JobScanBackup,
+    mode: "merge" | "replace" = "merge"
+  ): Promise<BackupImportSummary> {
+    return apiFetch("/backup/import", {
+      method: "POST",
+      body: JSON.stringify({ mode, backup }),
     });
   },
 };

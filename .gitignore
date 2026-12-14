@@ -21,6 +21,7 @@ data/
 *.p12
 *.pfx
 proxies.txt
+jobscan-backup*.json
 *credentials*
 *secret*
 user_config.*

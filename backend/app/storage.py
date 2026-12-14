@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from .schemas import (
+    BackupImportSummary,
+    JobScanBackup,
     NormalizedJob,
     PipelineStatus,
     SavedSearch,
@@ -20,6 +22,7 @@ from .schemas import (
     TrackedJob,
     TrackedJobPatch,
     TrackedJobUpsert,
+    UserPreferences,
 )
 
 
@@ -89,6 +92,12 @@ class LocalStore:
 
                 CREATE INDEX IF NOT EXISTS idx_tracked_jobs_updated_at
                     ON tracked_jobs (updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    id TEXT PRIMARY KEY,
+                    prefs_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -331,3 +340,163 @@ class LocalStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM tracked_jobs WHERE uid = ?", (uid,))
             return cur.rowcount > 0
+
+    # ---------------- User Preferences ----------------
+
+    def get_preferences(self) -> UserPreferences:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT prefs_json, updated_at FROM user_preferences WHERE id = 'default'"
+            ).fetchone()
+            if not row:
+                return UserPreferences()
+            prefs = UserPreferences.model_validate_json(row["prefs_json"])
+            prefs.updated_at = row["updated_at"]
+            return prefs
+
+    def save_preferences(self, prefs: UserPreferences) -> UserPreferences:
+        now = _now_iso()
+        updated = prefs.model_copy(update={"updated_at": now})
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_preferences (id, prefs_json, updated_at)
+                VALUES ('default', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    prefs_json = excluded.prefs_json,
+                    updated_at = excluded.updated_at
+                """,
+                (updated.model_dump_json(), now),
+            )
+        return updated
+
+    # ---------------- Portable Backup & Restore ----------------
+
+    def export_backup(self, include_history: bool = True) -> JobScanBackup:
+        with self._lock:
+            prefs = self.get_preferences()
+            saved_searches = self.list_saved_searches()
+            tracked_jobs = self.list_tracked_jobs()
+            runs: list[SearchRunDetail] = []
+            if include_history:
+                summaries = self.list_search_runs(limit=100)
+                for s in summaries:
+                    detail = self.get_search_run(s.run_id)
+                    if detail is not None:
+                        runs.append(detail)
+
+        return JobScanBackup(
+            exported_at=_now_iso(),
+            preferences=prefs,
+            saved_searches=saved_searches,
+            tracked_jobs=tracked_jobs,
+            search_runs=runs,
+        )
+
+    def import_backup(
+        self, backup: JobScanBackup, mode: str = "merge"
+    ) -> BackupImportSummary:
+        now = _now_iso()
+        restored_prefs = backup.preferences.model_copy(update={"updated_at": now})
+
+        with self._lock, self._connect() as conn:
+            if mode == "replace":
+                conn.execute("DELETE FROM saved_searches")
+                conn.execute("DELETE FROM tracked_jobs")
+                conn.execute("DELETE FROM search_runs")
+
+            conn.execute(
+                """
+                INSERT INTO user_preferences (id, prefs_json, updated_at)
+                VALUES ('default', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    prefs_json = excluded.prefs_json,
+                    updated_at = excluded.updated_at
+                """,
+                (restored_prefs.model_dump_json(), now),
+            )
+
+            for item in backup.saved_searches:
+                conn.execute(
+                    """
+                    INSERT INTO saved_searches (id, name, request_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        request_json = excluded.request_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        item.id,
+                        item.name,
+                        item.request.model_dump_json(),
+                        item.created_at or now,
+                        item.updated_at or now,
+                    ),
+                )
+
+            for t in backup.tracked_jobs:
+                conn.execute(
+                    """
+                    INSERT INTO tracked_jobs (uid, pipeline_status, notes, saved_at, updated_at, job_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid) DO UPDATE SET
+                        pipeline_status = excluded.pipeline_status,
+                        notes = excluded.notes,
+                        updated_at = excluded.updated_at,
+                        job_json = excluded.job_json
+                    """,
+                    (
+                        t.uid,
+                        t.pipeline_status,
+                        t.notes,
+                        t.saved_at or now,
+                        t.updated_at or now,
+                        t.job.model_dump_json(),
+                    ),
+                )
+
+            for detail in backup.search_runs:
+                conn.execute(
+                    """
+                    INSERT INTO search_runs (
+                        run_id, created_at, completed_at, status,
+                        request_json, site_statuses_json, total_jobs,
+                        unique_jobs_count, columns_returned_json, extra_columns_json,
+                        jobspy_version, jobs_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        completed_at = excluded.completed_at,
+                        status = excluded.status,
+                        site_statuses_json = excluded.site_statuses_json,
+                        total_jobs = excluded.total_jobs,
+                        unique_jobs_count = excluded.unique_jobs_count,
+                        columns_returned_json = excluded.columns_returned_json,
+                        extra_columns_json = excluded.extra_columns_json,
+                        jobspy_version = excluded.jobspy_version,
+                        jobs_json = excluded.jobs_json
+                    """,
+                    (
+                        detail.run_id,
+                        detail.created_at,
+                        detail.completed_at,
+                        detail.status,
+                        detail.request.model_dump_json(),
+                        json.dumps([s.model_dump() for s in detail.site_statuses]),
+                        detail.total_jobs,
+                        detail.unique_jobs_count,
+                        json.dumps(detail.columns_returned),
+                        json.dumps(detail.extra_columns_discovered),
+                        detail.jobspy_version,
+                        json.dumps([j.model_dump() for j in detail.jobs]),
+                    ),
+                )
+
+        return BackupImportSummary(
+            mode="replace" if mode == "replace" else "merge",
+            preferences_restored=True,
+            saved_searches_imported=len(backup.saved_searches),
+            tracked_jobs_imported=len(backup.tracked_jobs),
+            search_runs_imported=len(backup.search_runs),
+            preferences=restored_prefs,
+        )

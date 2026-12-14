@@ -215,3 +215,121 @@ def test_fastapi_v1_contract_endpoints(tmp_path: Path) -> None:
         )
         assert r_patch.status_code == 200
         assert r_patch.json()["pipeline_status"] == "applied"
+
+
+def test_portable_backup_export_and_import_roundtrip(tmp_path: Path) -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        # Device A: configure preferences (including proxies), saved preset, and tracked job
+        device_a_store = LocalStore(db_path=tmp_path / "device_a.db")
+        app.state.store = device_a_store
+        app.state.search_manager.store = device_a_store
+
+        r_prefs = client.put(
+            "/api/v1/preferences",
+            json={
+                "theme": "dark",
+                "sidebar_open": False,
+                "default_search_request": {
+                    "sites": ["indeed", "glassdoor"],
+                    "search_term": "staff backend engineer",
+                    "location": "Seattle, WA",
+                    "country_indeed": "usa",
+                    "proxies": ["user:pass@proxy.example:8080", "socks5://127.0.0.1:1080"],
+                    "results_wanted": 35,
+                },
+                "client_filters": {
+                    "query": "",
+                    "dedupe": True,
+                    "hasSalaryOnly": True,
+                    "remoteOnly": False,
+                    "minAnnualSalary": 140000,
+                    "sortBy": "salary_desc",
+                    "viewMode": "table",
+                },
+            },
+        )
+        assert r_prefs.status_code == 200
+
+        r_preset = client.post(
+            "/api/v1/saved-searches",
+            json={
+                "name": "Proxy Remote Hunt",
+                "request": {
+                    "sites": ["indeed", "linkedin"],
+                    "search_term": "python",
+                    "is_remote": True,
+                    "proxies": ["user:pass@proxy.example:8080"],
+                },
+            },
+        )
+        assert r_preset.status_code == 200
+
+        sample_job = NormalizedJob(
+            uid="job-portable-1",
+            dedupe_key="dk-1",
+            site="indeed",
+            job_url="https://example.com/jobs/1",
+            title="Principal Engineer",
+            company="Orbit Systems",
+        )
+        assert (
+            client.put(
+                "/api/v1/tracked-jobs/job-portable-1",
+                json={
+                    "job": sample_job.model_dump(),
+                    "pipeline_status": "interview",
+                    "notes": "Onsite scheduled Tuesday",
+                },
+            ).status_code
+            == 200
+        )
+
+        # Export portable JSON backup from Device A
+        r_export = client.get("/api/v1/backup/export?include_history=true")
+        assert r_export.status_code == 200
+        assert "jobscan-backup-" in r_export.headers.get("content-disposition", "")
+        backup_payload = r_export.json()
+        assert backup_payload["format"] == "jobscan-backup"
+        assert backup_payload["backup_version"] == 1
+        assert len(backup_payload["preferences"]["default_search_request"]["proxies"]) == 2
+        assert len(backup_payload["saved_searches"]) == 1
+        assert len(backup_payload["tracked_jobs"]) == 1
+
+        # Device B: brand-new empty SQLite database
+        device_b_store = LocalStore(db_path=tmp_path / "device_b.db")
+        app.state.store = device_b_store
+        app.state.search_manager.store = device_b_store
+        assert client.get("/api/v1/saved-searches").json() == []
+        assert client.get("/api/v1/tracked-jobs").json() == []
+
+        # Import backup into Device B
+        r_import = client.post(
+            "/api/v1/backup/import",
+            json={"mode": "replace", "backup": backup_payload},
+        )
+        assert r_import.status_code == 200
+        summary = r_import.json()
+        assert summary["preferences_restored"] is True
+        assert summary["saved_searches_imported"] == 1
+        assert summary["tracked_jobs_imported"] == 1
+
+        # Verify Device B matches Device A exactly
+        restored_prefs = client.get("/api/v1/preferences").json()
+        assert restored_prefs["theme"] == "dark"
+        assert restored_prefs["sidebar_open"] is False
+        assert restored_prefs["default_search_request"]["proxies"] == [
+            "user:pass@proxy.example:8080",
+            "socks5://127.0.0.1:1080",
+        ]
+        assert restored_prefs["client_filters"]["viewMode"] == "table"
+
+        restored_presets = client.get("/api/v1/saved-searches").json()
+        assert len(restored_presets) == 1
+        assert restored_presets[0]["name"] == "Proxy Remote Hunt"
+        assert restored_presets[0]["request"]["proxies"] == ["user:pass@proxy.example:8080"]
+
+        restored_tracked = client.get("/api/v1/tracked-jobs").json()
+        assert len(restored_tracked) == 1
+        assert restored_tracked[0]["pipeline_status"] == "interview"
+        assert restored_tracked[0]["notes"] == "Onsite scheduled Tuesday"

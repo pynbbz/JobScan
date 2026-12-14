@@ -2,6 +2,7 @@ import {
   Bookmark,
   Compass,
   Cpu,
+  HardDriveDownload,
   History,
   Moon,
   Sun,
@@ -17,6 +18,7 @@ interface TopBarProps {
   historyCount: number;
   systemStatus: JobSpySystemStatus | null;
   onOpenEngineModal: () => void;
+  onOpenBackupModal: () => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
 }
@@ -28,6 +30,7 @@ export function TopBar({
   historyCount,
   systemStatus,
   onOpenEngineModal,
+  onOpenBackupModal,
   darkMode,
   onToggleDarkMode,
 }: TopBarProps) {
@@ -94,8 +97,18 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Right Controls: JobSpy Engine Pill + Theme */}
+        {/* Right Controls: Backup/Restore + JobSpy Engine Pill + Theme */}
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenBackupModal}
+            title="Export or restore your local preferences, proxies, presets, and tracker"
+            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-indigo-700 dark:hover:text-indigo-300"
+          >
+            <HardDriveDownload className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Backup</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenEngineModal}

@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .jobspy_adapter import BOOT_ID, get_jobspy_version
-from .routes import capabilities, saved, search, system
+from .routes import backup, capabilities, saved, search, system
 from .schemas import API_CONTRACT_VERSION
 from .search_manager import SearchManager
 from .storage import LocalStore
@@ -66,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(capabilities.router)
     app.include_router(search.router)
     app.include_router(saved.router)
+    app.include_router(backup.router)
     app.include_router(system.router)
 
     @app.get("/api/health")

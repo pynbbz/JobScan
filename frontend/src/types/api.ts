@@ -161,6 +161,42 @@ export interface TrackedJob {
   job: NormalizedJob;
 }
 
+export interface UserPreferences {
+  theme: "light" | "dark";
+  sidebar_open: boolean;
+  default_search_request: SearchRequest;
+  client_filters: {
+    query: string;
+    dedupe: boolean;
+    hasSalaryOnly: boolean;
+    remoteOnly: boolean;
+    minAnnualSalary: number;
+    sortBy: "newest" | "salary_desc" | "company_asc" | "title_asc";
+    viewMode: "cards" | "table";
+  };
+  updated_at: string | null;
+}
+
+export interface JobScanBackup {
+  format: "jobscan-backup";
+  backup_version: number;
+  exported_at: string;
+  contract_version: string;
+  preferences: UserPreferences;
+  saved_searches: SavedSearch[];
+  tracked_jobs: TrackedJob[];
+  search_runs: SearchRunDetail[];
+}
+
+export interface BackupImportSummary {
+  mode: "merge" | "replace";
+  preferences_restored: boolean;
+  saved_searches_imported: number;
+  tracked_jobs_imported: number;
+  search_runs_imported: number;
+  preferences: UserPreferences;
+}
+
 export interface UpstreamCommit {
   sha: string;
   short_sha: string;

@@ -201,6 +201,53 @@ class TrackedJob(BaseModel):
     job: NormalizedJob
 
 
+class UserPreferences(BaseModel):
+    """Portable user workspace preferences persisted in SQLite and included in backups."""
+
+    theme: Literal["light", "dark"] = "light"
+    sidebar_open: bool = True
+    default_search_request: SearchRequest = Field(default_factory=SearchRequest)
+    client_filters: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "query": "",
+            "dedupe": True,
+            "hasSalaryOnly": False,
+            "remoteOnly": False,
+            "minAnnualSalary": 0,
+            "sortBy": "newest",
+            "viewMode": "cards",
+        }
+    )
+    updated_at: str | None = None
+
+
+class JobScanBackup(BaseModel):
+    """Portable versioned user-data backup for migrating across devices."""
+
+    format: Literal["jobscan-backup"] = "jobscan-backup"
+    backup_version: int = 1
+    exported_at: str
+    contract_version: str = API_CONTRACT_VERSION
+    preferences: UserPreferences = Field(default_factory=UserPreferences)
+    saved_searches: list[SavedSearch] = Field(default_factory=list)
+    tracked_jobs: list[TrackedJob] = Field(default_factory=list)
+    search_runs: list[SearchRunDetail] = Field(default_factory=list)
+
+
+class BackupImportRequest(BaseModel):
+    mode: Literal["merge", "replace"] = "merge"
+    backup: JobScanBackup
+
+
+class BackupImportSummary(BaseModel):
+    mode: Literal["merge", "replace"]
+    preferences_restored: bool
+    saved_searches_imported: int
+    tracked_jobs_imported: int
+    search_runs_imported: int
+    preferences: UserPreferences
+
+
 class UpstreamCommit(BaseModel):
     sha: str
     short_sha: str

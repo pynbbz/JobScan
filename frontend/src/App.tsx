@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api, subscribeToSearchRun } from "./api/client";
 import { AnalyticsStrip } from "./components/AnalyticsStrip";
+import { BackupRestoreModal } from "./components/BackupRestoreModal";
 import { EngineStatusModal, type UpdatePhase } from "./components/EngineStatusModal";
 import { HistoryPresetsView } from "./components/HistoryPresetsView";
 import { JobDetailDrawer } from "./components/JobDetailDrawer";
@@ -21,6 +22,7 @@ import { SiteProgressBar } from "./components/SiteProgressBar";
 import { type NavTab, TopBar } from "./components/TopBar";
 import { TrackerView } from "./components/TrackerView";
 import type {
+  BackupImportSummary,
   CapabilitiesResponse,
   JobSpySystemStatus,
   NormalizedJob,
@@ -30,6 +32,7 @@ import type {
   SearchRunSummary,
   SiteExecutionStatus,
   TrackedJob,
+  UserPreferences,
 } from "./types/api";
 import { DEFAULT_SEARCH_REQUEST } from "./types/api";
 import { exportJobsClientSide } from "./utils/format";
@@ -54,6 +57,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("discover");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [engineModalOpen, setEngineModalOpen] = useState(false);
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [prefsHydrated, setPrefsHydrated] = useState(false);
 
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
   const [systemStatus, setSystemStatus] = useState<JobSpySystemStatus | null>(null);
@@ -96,13 +101,14 @@ export default function App() {
     localStorage.setItem("jobscan-theme", darkMode ? "dark" : "light");
   }, [darkMode]);
 
-  // Initial bootstrap: capabilities, engine status, history, presets, tracker
+  // Initial bootstrap: capabilities, engine status, preferences, history, presets, tracker
   const loadInitialData = useCallback(async () => {
     try {
       setBootError(null);
-      const [caps, sys, presets, history, tracked] = await Promise.all([
+      const [caps, sys, prefs, presets, history, tracked] = await Promise.all([
         api.getCapabilities(),
         api.getSystemStatus(false),
+        api.getPreferences(),
         api.listSavedSearches(),
         api.listSearchRuns(30),
         api.listTrackedJobs(),
@@ -113,11 +119,20 @@ export default function App() {
       setRunHistory(history);
       setTrackedJobs(tracked);
 
-      // Sync default sites from live capabilities
-      const defaults = caps.sites.filter((s) => s.default_enabled).map((s) => s.id);
-      if (defaults.length > 0) {
-        setRequest((prev) => ({ ...prev, sites: defaults }));
+      if (prefs.updated_at) {
+        // Restore user's persisted preferences, workbench query & proxy defaults
+        setDarkMode(prefs.theme === "dark");
+        setSidebarOpen(prefs.sidebar_open);
+        setRequest({ ...DEFAULT_SEARCH_REQUEST, ...prefs.default_search_request });
+        setFilters({ ...DEFAULT_CLIENT_FILTERS, ...prefs.client_filters });
+      } else {
+        // Fresh install: sync default sites from live capabilities
+        const defaults = caps.sites.filter((s) => s.default_enabled).map((s) => s.id);
+        if (defaults.length > 0) {
+          setRequest((prev) => ({ ...prev, sites: defaults }));
+        }
       }
+      setPrefsHydrated(true);
 
       // Non-blocking background upstream update check on launch
       setCheckingUpstream(true);
@@ -148,7 +163,25 @@ export default function App() {
     };
   }, [loadInitialData]);
 
-  // Keyboard shortcuts: "/" focuses instant filter, "Escape" closes detail drawer or modal
+  // Auto-persist workspace preferences & proxy/query defaults to local SQLite (debounced)
+  useEffect(() => {
+    if (!prefsHydrated) return;
+    const handle = window.setTimeout(() => {
+      const payload: UserPreferences = {
+        theme: darkMode ? "dark" : "light",
+        sidebar_open: sidebarOpen,
+        default_search_request: request,
+        client_filters: { ...filters, query: "" },
+        updated_at: null,
+      };
+      api.savePreferences(payload).catch(() => {
+        // ignore transient save error if backend is restarting
+      });
+    }, 600);
+    return () => window.clearTimeout(handle);
+  }, [prefsHydrated, darkMode, sidebarOpen, request, filters]);
+
+  // Keyboard shortcuts: "/" focuses instant filter, "Escape" closes detail drawer or modals
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -159,7 +192,8 @@ export default function App() {
           target.tagName === "SELECT");
 
       if (e.key === "Escape") {
-        if (engineModalOpen) setEngineModalOpen(false);
+        if (backupModalOpen) setBackupModalOpen(false);
+        else if (engineModalOpen) setEngineModalOpen(false);
         else if (selectedJob) setSelectedJob(null);
       } else if (e.key === "/" && !isInput && activeTab === "discover") {
         e.preventDefault();
@@ -168,7 +202,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeTab, engineModalOpen, selectedJob]);
+  }, [activeTab, backupModalOpen, engineModalOpen, selectedJob]);
 
   const trackedMap = useMemo(
     () => new Map(trackedJobs.map((t) => [t.uid, t])),
@@ -505,6 +539,26 @@ export default function App() {
     }
   };
 
+  const handleBackupImported = async (summary: BackupImportSummary) => {
+    const [presets, history, tracked] = await Promise.all([
+      api.listSavedSearches(),
+      api.listSearchRuns(30),
+      api.listTrackedJobs(),
+    ]);
+    setSavedSearches(presets);
+    setRunHistory(history);
+    setTrackedJobs(tracked);
+
+    const p = summary.preferences;
+    setDarkMode(p.theme === "dark");
+    setSidebarOpen(p.sidebar_open);
+    setRequest({ ...DEFAULT_SEARCH_REQUEST, ...p.default_search_request });
+    setFilters({ ...DEFAULT_CLIENT_FILTERS, ...p.client_filters });
+    showToast(
+      `Restored backup: ${summary.saved_searches_imported} preset(s), ${summary.tracked_jobs_imported} tracked job(s)`
+    );
+  };
+
   const handleExport = (format: "csv" | "json" | "jsonl") => {
     if (displayedJobs.length === 0) return;
     // Export the exact currently-filtered view cleanly
@@ -525,6 +579,7 @@ export default function App() {
         historyCount={savedSearches.length + runHistory.length}
         systemStatus={systemStatus}
         onOpenEngineModal={() => setEngineModalOpen(true)}
+        onOpenBackupModal={() => setBackupModalOpen(true)}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
       />
@@ -853,6 +908,18 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* Portable Backup & Restore Modal */}
+      <BackupRestoreModal
+        open={backupModalOpen}
+        onClose={() => setBackupModalOpen(false)}
+        proxyCount={request.proxies.length}
+        presetsCount={savedSearches.length}
+        trackedCount={trackedJobs.length}
+        runsCount={runHistory.length}
+        onImportComplete={handleBackupImported}
+        onExportTriggered={() => showToast("Backup downloaded")}
+      />
 
       {/* Engine Status & Upstream Sync Modal */}
       <EngineStatusModal
