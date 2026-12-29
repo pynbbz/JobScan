@@ -1,15 +1,110 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 from ..schemas import NormalizedJob, SearchRequest
 from .introspection import get_supported_scrape_params
 from .normalizer import normalize_dataframe
 
 logger = logging.getLogger(__name__)
+
+_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$")
+_HOST_PORT_RE = re.compile(r"^(\[[0-9a-fA-F:]+\]|[^:/@\s]+):(\d{1,5})/?$")
+
+
+def _is_valid_port(port_str: str) -> bool:
+    return port_str.isdigit() and 1 <= int(port_str) <= 65535
+
+
+def _looks_like_host_port_user_pass(body: str) -> tuple[str, str, str, str] | None:
+    if body.startswith("["):
+        return None
+    parts = body.split(":", 3)
+    if len(parts) != 4:
+        return None
+    host, port, username, password = parts
+    if (
+        host
+        and not any(ch in host for ch in ("/", "@", " ", "\t"))
+        and _is_valid_port(port)
+        and username
+    ):
+        return (host, port, username, password)
+    return None
+
+
+def normalize_proxy(raw: str) -> str:
+    """
+    Normalizes common proxy export formats into URL syntax accepted by JobSpy
+    (requests/urllib3 and curl_cffi), without modifying upstream JobSpy.
+
+    Supported inputs:
+    - 'localhost' / 'http://localhost' (JobSpy direct-connection sentinel)
+    - 'host:port' / 'scheme://host:port'
+    - 'user:pass@host:port' / 'scheme://user:pass@host:port'
+    - 'host:port:user:pass' / 'scheme://host:port:user:pass' (e.g. Decodo, Webshare, IPRoyal)
+    """
+    proxy = raw.strip()
+    if not proxy:
+        return ""
+    if proxy in ("localhost", "http://localhost"):
+        return proxy
+
+    scheme = ""
+    body = proxy
+    scheme_match = _SCHEME_RE.match(proxy)
+    if scheme_match:
+        scheme, body = scheme_match.group(1), scheme_match.group(2)
+
+    # Check if already in user[:pass]@host:port form
+    if "@" in body:
+        userinfo, hostport = body.rsplit("@", 1)
+        hostport_match = _HOST_PORT_RE.match(hostport)
+        if hostport_match and _is_valid_port(hostport_match.group(2)):
+            host_part = hostport_match.group(1)
+            # Disambiguate host:port:user:p@ss:1234 from user:pass@host:port
+            is_host_port_user_pass = (
+                userinfo.count(":") >= 3
+                and _looks_like_host_port_user_pass(body) is not None
+                and "." not in host_part
+                and not host_part.startswith("[")
+                and host_part.lower() != "localhost"
+            )
+            if not is_host_port_user_pass:
+                if any(ch in userinfo for ch in ("@", "/", "?", "#")) or userinfo.count(":") > 1:
+                    if ":" in userinfo:
+                        user, password = userinfo.split(":", 1)
+                        userinfo = f"{quote(user, safe='%')}:{quote(password, safe='%')}"
+                    else:
+                        userinfo = quote(userinfo, safe="%")
+                    return f"{scheme}{userinfo}@{hostport}"
+                return proxy
+
+    # Convert provider format: [scheme://]host:port:username:password
+    parsed_4 = _looks_like_host_port_user_pass(body)
+    if parsed_4 is not None:
+        host, port, username, password = parsed_4
+        encoded_user = quote(username, safe="")
+        encoded_pass = quote(password, safe="")
+        return f"{scheme}{encoded_user}:{encoded_pass}@{host}:{port}"
+
+    return proxy
+
+
+def normalize_proxies(proxies: list[str] | None) -> list[str]:
+    if not proxies:
+        return []
+    out: list[str] = []
+    for item in proxies:
+        normalized = normalize_proxy(item)
+        if normalized:
+            out.append(normalized)
+    return out
 
 
 @dataclass
@@ -50,7 +145,7 @@ def build_scrape_kwargs(
         "easy_apply": request.easy_apply,
         "results_wanted": request.results_wanted,
         "country_indeed": request.country_indeed or "usa",
-        "proxies": [p.strip() for p in request.proxies if p.strip()] or None,
+        "proxies": normalize_proxies(request.proxies) or None,
         "ca_cert": request.ca_cert or None,
         "description_format": request.description_format or "markdown",
         "linkedin_company_ids": request.linkedin_company_ids or None,

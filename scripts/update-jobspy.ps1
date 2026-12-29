@@ -30,6 +30,8 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $VendorDir = Join-Path $RepoRoot "vendor\JobSpy"
 $BackendDir = Join-Path $RepoRoot "backend"
 $DataDir = Join-Path $RepoRoot "data"
+. (Join-Path $PSScriptRoot "uv-helpers.ps1")
+
 if (-not $ResultJson) {
     if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir | Out-Null }
     $ResultJson = Join-Path $DataDir "last_update_result.json"
@@ -39,21 +41,6 @@ $logLines = New-Object System.Collections.Generic.List[string]
 function Add-Log([string]$msg, [string]$color = "White") {
     $logLines.Add($msg)
     Write-Host $msg -ForegroundColor $color
-}
-
-function Invoke-Native([string]$exe, [string[]]$argList) {
-    # PowerShell 5.1 treats stderr from native tools (like git/uv) as terminating errors
-    # when $ErrorActionPreference is "Stop". Switch to "Continue" and inspect $LASTEXITCODE.
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $out = & $exe @argList 2>&1
-        $code = $LASTEXITCODE
-        $text = ($out | ForEach-Object { $_.ToString() }) -join "`n"
-        return @{ Code = $code; Output = $text.Trim() }
-    } finally {
-        $ErrorActionPreference = $prev
-    }
 }
 
 function Write-ResultJson($obj) {
@@ -69,7 +56,7 @@ function Write-ResultJson($obj) {
 }
 
 function Get-CapabilitySnapshot {
-    $res = Invoke-Native "uv" @("run", "--directory", $BackendDir, "python", "-m", "app.jobspy_adapter.cli_report")
+    $res = Invoke-Native "uv" @("run", "--no-sync", "--directory", $BackendDir, "python", "-m", "app.jobspy_adapter.cli_report")
     if ($res.Code -ne 0 -or -not $res.Output) {
         return $null
     }
@@ -81,7 +68,10 @@ function Get-CapabilitySnapshot {
 }
 
 $beforeCommit = $null
+$beforeCommitFull = $null
+$beforeBranch = $null
 $afterCommit = $null
+$afterCommitFull = $null
 $beforeVersion = $null
 $afterVersion = $null
 $beforeSnap = $null
@@ -101,7 +91,9 @@ try {
         throw "vendor/JobSpy has uncommitted local changes. Keep vendor/JobSpy untouched so updates stay conflict-free."
     }
 
+    $beforeCommitFull = (Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "HEAD")).Output
     $beforeCommit = (Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "--short", "HEAD")).Output
+    $beforeBranch = (Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "--abbrev-ref", "HEAD")).Output
     $beforeSnap = Get-CapabilitySnapshot
     if ($beforeSnap) { $beforeVersion = $beforeSnap.jobspy_version }
 
@@ -117,40 +109,74 @@ try {
         if ($coRes.Output) { $logLines.Add($coRes.Output) }
         if ($coRes.Code -ne 0) { throw "git checkout '$Ref' failed: $($coRes.Output)" }
     } else {
-        $branchRes = Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "--abbrev-ref", "HEAD")
-        if ($branchRes.Output -eq "HEAD") {
-            $coMain = Invoke-Native "git" @("-C", $VendorDir, "checkout", "main")
-            if ($coMain.Code -ne 0) { throw "git checkout main failed: $($coMain.Output)" }
+        $targetRef = "origin/main"
+        $verifyMain = Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "--verify", "refs/remotes/origin/main")
+        if ($verifyMain.Code -ne 0) {
+            $targetRef = "origin/HEAD"
         }
-        $pullRes = Invoke-Native "git" @("-C", $VendorDir, "pull", "--ff-only", "origin", "main")
-        if ($pullRes.Output) { Add-Log $pullRes.Output "Gray" }
-        if ($pullRes.Code -ne 0) { throw "git pull --ff-only failed: $($pullRes.Output)" }
+        $coMain = Invoke-Native "git" @("-C", $VendorDir, "checkout", "-B", "main", $targetRef)
+        if ($coMain.Output) { $logLines.Add($coMain.Output) }
+        if ($coMain.Code -ne 0) { throw "git checkout -B main $targetRef failed: $($coMain.Output)" }
     }
 
+    $afterCommitFull = (Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "HEAD")).Output
     $afterCommit = (Invoke-Native "git" @("-C", $VendorDir, "rev-parse", "--short", "HEAD")).Output
+    if ($beforeCommitFull -eq $afterCommitFull) {
+        Add-Log "Already at latest upstream commit ($afterCommit)." "Gray"
+    } else {
+        Add-Log "Checked out upstream commit: $beforeCommit -> $afterCommit" "Gray"
+    }
 
     Add-Log "Syncing backend dependencies with uv..." "Cyan"
-    $syncRes = Invoke-Native "uv" @("sync", "--project", $BackendDir)
-    if ($syncRes.Output) { $logLines.Add($syncRes.Output) }
+    $syncRes = Invoke-UvSyncSafe -BackendDir $BackendDir -LogCallback {
+        param($m, $c)
+        Add-Log $m $c
+    }
+    if ($syncRes.Output) {
+        if ($syncRes.Code -ne 0) {
+            Add-Log $syncRes.Output "Yellow"
+        } else {
+            $logLines.Add($syncRes.Output)
+        }
+    }
     $syncOk = ($syncRes.Code -eq 0)
 
     $testOk = $false
     if ($syncOk) {
         Add-Log "Running Frontend/Backend Contract Compatibility Tests..." "Cyan"
-        $testRes = Invoke-Native "uv" @("run", "--directory", $BackendDir, "pytest", "-v")
+        $testRes = Invoke-Native "uv" @("run", "--no-sync", "--directory", $BackendDir, "pytest", "-v")
         if ($testRes.Output) { Add-Log $testRes.Output "Gray" }
         $testOk = ($testRes.Code -eq 0)
     }
 
     if (-not $syncOk -or -not $testOk) {
-        $reason = if (-not $syncOk) { "uv sync failed after pulling $afterCommit." } else { "Contract compatibility tests failed for $afterCommit." }
+        $reason = if (-not $syncOk) {
+            $errLine = ($syncRes.Output -split "`n" | Where-Object { $_ -match '(?i)^\s*error:' } | Select-Object -Last 1)
+            if ($errLine) {
+                "uv sync failed after pulling $afterCommit ($($errLine.Trim()))."
+            } else {
+                "uv sync failed after pulling $afterCommit."
+            }
+        } else {
+            "Contract compatibility tests failed for $afterCommit."
+        }
         Add-Log "CONTRACT CHECK FAILED: $reason" "Red"
 
         $rolledBack = $false
-        if ($AutoRollback -and $beforeCommit -and $beforeCommit -ne $afterCommit) {
+        if ($AutoRollback -and $beforeCommitFull -and $beforeCommitFull -ne $afterCommitFull) {
             Add-Log "AutoRollback enabled: reverting vendor/JobSpy back to $beforeCommit..." "Yellow"
-            $null = Invoke-Native "git" @("-C", $VendorDir, "checkout", $beforeCommit)
-            $null = Invoke-Native "uv" @("sync", "--project", $BackendDir)
+            if ($beforeBranch -and $beforeBranch -ne "HEAD") {
+                $null = Invoke-Native "git" @("-C", $VendorDir, "checkout", "-B", $beforeBranch, $beforeCommitFull)
+            } else {
+                $null = Invoke-Native "git" @("-C", $VendorDir, "checkout", $beforeCommitFull)
+            }
+            $rbSync = Invoke-UvSyncSafe -BackendDir $BackendDir -LogCallback {
+                param($m, $c)
+                Add-Log $m $c
+            }
+            if ($rbSync.Code -ne 0 -and $rbSync.Output) {
+                Add-Log "Warning: rollback uv sync returned exit $($rbSync.Code): $($rbSync.Output)" "Yellow"
+            }
             $rolledBack = $true
             $afterCommit = $beforeCommit
         }

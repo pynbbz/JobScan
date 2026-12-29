@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BookmarkPlus,
@@ -43,6 +43,17 @@ const HOURS_PRESETS: { label: string; value: number | null }[] = [
   { label: "30d", value: 720 },
 ];
 
+function parseProxies(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
 export function SearchWorkbench({
   capabilities,
   request,
@@ -57,6 +68,14 @@ export function SearchWorkbench({
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [showSaveInput, setShowSaveInput] = useState(false);
+  const [proxiesText, setProxiesText] = useState(() => (request.proxies ?? []).join("\n"));
+
+  useEffect(() => {
+    const incoming = request.proxies ?? [];
+    setProxiesText((current) =>
+      sameStringList(parseProxies(current), incoming) ? current : incoming.join("\n")
+    );
+  }, [request.proxies]);
 
   const sites = capabilities?.sites ?? [];
   const countries = capabilities?.countries ?? [{ id: "usa", label: "USA" }];
@@ -131,7 +150,10 @@ export function SearchWorkbench({
         </div>
         <button
           type="button"
-          onClick={() => onChange({ ...DEFAULT_SEARCH_REQUEST })}
+          onClick={() => {
+            onChange({ ...DEFAULT_SEARCH_REQUEST });
+            setProxiesText("");
+          }}
           title="Reset query to defaults"
           className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
         >
@@ -534,23 +556,33 @@ export function SearchWorkbench({
                 )}
 
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                    Proxies (one per line — rotated round-robin)
-                  </label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Proxies (one per line — rotated round-robin)
+                    </label>
+                    {request.proxies.length > 0 && (
+                      <span className="text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                        {request.proxies.length}{" "}
+                        {request.proxies.length === 1 ? "proxy" : "proxies"}
+                      </span>
+                    )}
+                  </div>
                   <textarea
-                    rows={2}
-                    value={request.proxies.join("\n")}
-                    onChange={(e) =>
-                      update(
-                        "proxies",
-                        e.target.value
-                          .split(/\r?\n/)
-                          .map((line) => line.trim())
-                          .filter(Boolean)
-                      )
+                    rows={4}
+                    value={proxiesText}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setProxiesText(raw);
+                      const parsed = parseProxies(raw);
+                      if (!sameStringList(parsed, request.proxies ?? [])) {
+                        update("proxies", parsed);
+                      }
+                    }}
+                    placeholder={
+                      "host:port:user:pass (e.g. Decodo)\nuser:pass@host:port\nsocks5://user:pass@host:port"
                     }
-                    placeholder={"user:pass@host:port\nsocks5://user:pass@host:port\nlocalhost"}
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-900"
+                    spellCheck={false}
+                    className="w-full resize-y rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-900"
                   />
                 </div>
 

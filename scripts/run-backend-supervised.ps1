@@ -13,10 +13,12 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $BackendDir = Join-Path $RepoRoot "backend"
+$BackendVenv = Join-Path $BackendDir ".venv"
 $DataDir = Join-Path $RepoRoot "data"
 $SentinelPath = Join-Path $DataDir ".restart_for_update"
 $ResultJsonPath = Join-Path $DataDir "last_update_result.json"
 $UpdateScript = Join-Path $PSScriptRoot "update-jobspy.ps1"
+. (Join-Path $PSScriptRoot "uv-helpers.ps1")
 
 if (-not (Test-Path $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir | Out-Null
@@ -28,8 +30,15 @@ if (Test-Path $SentinelPath) {
 }
 
 $env:JOBSCAN_SUPERVISED = "1"
+if ((Test-IsOneDrivePath -TargetPath $BackendDir) -and -not $env:UV_LINK_MODE) {
+    $env:UV_LINK_MODE = "copy"
+}
 
 while ($true) {
+    if (Test-Path -LiteralPath $BackendVenv) {
+        $null = Clear-ReadOnlyAttributes -RootPath $BackendVenv
+    }
+
     $uvArgs = @("run", "--directory", $BackendDir, "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$Port")
     if ($Reload) {
         $uvArgs += "--reload"
@@ -41,6 +50,7 @@ while ($true) {
     if (Test-Path $SentinelPath) {
         Write-Host ""
         Write-Host "[Supervisor] Update & Restart requested from Web UI..." -ForegroundColor Cyan
+        Wait-VenvProcessesExit -VenvDir $BackendVenv -TimeoutSeconds 5
         $ref = ""
         try {
             $req = Get-Content -Path $SentinelPath -Raw | ConvertFrom-Json

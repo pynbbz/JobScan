@@ -13,6 +13,8 @@ from app.jobspy_adapter import (
     get_contract_health,
     get_supported_scrape_params,
     normalize_dataframe,
+    normalize_proxies,
+    normalize_proxy,
     scrape_single_site,
 )
 from app.main import create_app
@@ -333,3 +335,61 @@ def test_portable_backup_export_and_import_roundtrip(tmp_path: Path) -> None:
         assert len(restored_tracked) == 1
         assert restored_tracked[0]["pipeline_status"] == "interview"
         assert restored_tracked[0]["notes"] == "Onsite scheduled Tuesday"
+
+
+def test_normalize_proxy_adapts_provider_and_standard_formats() -> None:
+    import requests
+    import urllib3
+    from jobspy.util import RotatingProxySession
+
+    # Decodo / Webshare host:port:user:pass (including special characters in password)
+    decodo = normalize_proxy("gate.decodo.com:10001:sampleuser:abc123=xy")
+    assert decodo == "sampleuser:abc123%3Dxy@gate.decodo.com:10001"
+    formatted = RotatingProxySession.format_proxy(decodo)["http"]
+    parsed = urllib3.util.parse_url(formatted)
+    assert parsed.host == "gate.decodo.com"
+    assert parsed.port == 10001
+    assert requests.utils.get_auth_from_url(formatted) == ("sampleuser", "abc123=xy")
+
+    # Provider format with explicit scheme and special chars (@ and :) in password
+    assert (
+        normalize_proxy("socks5://gate.decodo.com:10002:sampleuser:p@ss:123")
+        == "socks5://sampleuser:p%40ss%3A123@gate.decodo.com:10002"
+    )
+    assert (
+        normalize_proxy("192.168.1.10:8080:myuser:p@ss")
+        == "myuser:p%40ss@192.168.1.10:8080"
+    )
+
+    # Standard formats remain intact
+    assert normalize_proxy("user:pass@proxy.example.com:8080") == "user:pass@proxy.example.com:8080"
+    assert (
+        normalize_proxy("socks5://user:pass@proxy.example.com:1080")
+        == "socks5://user:pass@proxy.example.com:1080"
+    )
+    assert normalize_proxy("127.0.0.1:8080") == "127.0.0.1:8080"
+    assert normalize_proxy("localhost") == "localhost"
+    assert normalize_proxy("http://localhost") == "http://localhost"
+
+    # Standard user:pass@host:port with unencoded '@' in password
+    assert (
+        normalize_proxy("http://user:p@ss@proxy.example.com:8080")
+        == "http://user:p%40ss@proxy.example.com:8080"
+    )
+
+    # build_scrape_kwargs applies normalization before passing proxies to JobSpy
+    req = SearchRequest(
+        sites=["linkedin"],
+        search_term="engineer",
+        proxies=[
+            "  gate.decodo.com:10001:sampleuser:abc123=xy  ",
+            "",
+            "socks5://user:pass@proxy.example.com:1080",
+        ],
+    )
+    kwargs = build_scrape_kwargs(req, "linkedin", supported_params={"site_name", "proxies"})
+    assert kwargs["proxies"] == [
+        "sampleuser:abc123%3Dxy@gate.decodo.com:10001",
+        "socks5://user:pass@proxy.example.com:1080",
+    ]
+    assert normalize_proxies(["", "   "]) == []

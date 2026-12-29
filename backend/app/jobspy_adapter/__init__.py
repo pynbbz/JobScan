@@ -13,7 +13,7 @@ from .introspection import (
     get_supported_scrape_params,
 )
 from .normalizer import normalize_dataframe
-from .runner import build_scrape_kwargs, scrape_single_site
+from .runner import build_scrape_kwargs, normalize_proxies, normalize_proxy, scrape_single_site
 from .updater import BOOT_ID, get_system_status, trigger_update_and_restart
 
 __all__ = [
@@ -26,6 +26,8 @@ __all__ = [
     "get_supported_scrape_params",
     "get_system_status",
     "normalize_dataframe",
+    "normalize_proxies",
+    "normalize_proxy",
     "scrape_single_site",
     "trigger_update_and_restart",
 ]
